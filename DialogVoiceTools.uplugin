@@ -1,0 +1,18 @@
+{
+	"FileVersion": 3,
+	"Version": 2,
+	"VersionName": "1.0.0",
+	"FriendlyName": "DialogVoiceTools",
+	"Description": "Editor tool: binds ready voiceover to dialog phrases, generates lip sync from it and binds it (Voiceover and FaceAnimation tables).",
+	"Category": "Editor",
+	"CreatedBy": "stantravels",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EnabledByDefault": true,
+	"CanContainContent": true,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": false,
+	"Installed": false
+}

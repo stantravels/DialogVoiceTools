@@ -1,0 +1,6 @@
+Saved/
+Intermediate/
+__pycache__/
+*.pyc
+ThirdParty/rhubarb/*
+!ThirdParty/rhubarb/README.md
