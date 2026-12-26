@@ -16,6 +16,8 @@ Dialog Voice Tools is a Windows editor plugin for the **S.T.A.L.K.E.R. 2 Zone Ki
 
 The workflow was tested with Zone Kit on Unreal Engine 5.5.4 and Wwise 2024.1.10. The plugin reads a saved Wwise project with Wwise Authoring closed.
 
+**Before upgrading, copy `Saved` outside the plugin folder.** Deleting the old `DialogVoiceTools` folder also deletes the table and clip backups in `Saved/dvt/`. Restore `Saved` after installing the new version.
+
 1. Close Zone Kit. Copy the plugin folder into `Stalker2/Plugins/` so that the descriptor is at `Stalker2/Plugins/DialogVoiceTools/DialogVoiceTools.uplugin`.
 2. If you installed from source, follow the [Rhubarb setup instructions](ThirdParty/rhubarb/README.md) for lip sync. The Windows release archive includes Rhubarb and its resources.
 3. Start Zone Kit. Look for `DVT:` in **Output Log** and right-click a single **Dialog Blueprint** in the Content Browser.
@@ -33,7 +35,11 @@ Each event needs one direct Sound target with a source WAV for each language you
 3. Run **Check Lip Sync Donors**. If needed, use **Configure Lip Sync Donors** to supply a head mesh and clips for each speaker. Confirm every form to save the settings.
 4. Run **Build Lip Sync** to create localized NPC animations and populate the FaceAnimation table. Both build commands default to English and Ukrainian.
 
-Enable **Skip unvoiced lines** while recording is in progress. For the final check, turn it off and select every language you intend to ship. Duplicate events, invalid targets, unreadable WAV files, and conflicting bindings still block the build.
+For lip sync, use mono or stereo PCM WAV (8, 16, 24 or 32 bits) or IEEE float WAV (32 or 64 bits), including WAVE_FORMAT_EXTENSIBLE. For a line such as `[laughs] Good one, stalker`, the plugin sends only the spoken text to Rhubarb. Standalone laughter cues such as `[laughs]!` use the laughter profile.
+
+Enable **Skip unvoiced lines** while recording is in progress. Lip sync can skip missing text or failed speech analysis for individual recordings. For the final check, turn it off and select every language you intend to ship. Duplicate events, invalid targets, and unreadable WAV files still block the build. When fixed-duration SoundBank metadata is available, a difference of more than 50 ms from the WAV triggers a warning.
+
+The plugin asks before replacing conflicting bindings. **Clean Up Deleted Phrases** offers separate confirmations for removing obsolete bindings and unused generated clips. Save the dialog and stop PIE first. Backups are stored in `Saved/dvt/<mod>/<dialog>/` inside the plugin.
 
 ## Limitations
 

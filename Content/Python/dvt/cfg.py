@@ -2,7 +2,11 @@
 
 Returns nested dicts; `[n]` keys stay strings ("[0]"). Read-only, tolerant of unknown syntax.
 """
+import re
 from pathlib import Path
+
+
+_BEGIN = re.compile(r"^(.*?)\s*:\s*struct\.begin(?:\s*\{[^{}]*\})?$")
 
 
 def parse_text(text):
@@ -16,9 +20,9 @@ def parse_text(text):
             if len(stack) > 1:
                 stack.pop()
             continue
-        if line.endswith("struct.begin"):
-            key = line[:-len("struct.begin")].rstrip().rstrip(":").strip()
-            key = key.split(" : ")[0].strip()
+        begin = _BEGIN.fullmatch(line)
+        if begin or line.endswith("struct.begin"):
+            key = begin[1].strip() if begin else line[:-len("struct.begin")].strip()
             node = {}
             stack[-1][key] = node
             stack.append(node)

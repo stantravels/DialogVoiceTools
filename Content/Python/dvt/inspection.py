@@ -11,7 +11,7 @@ def bindings(asset):
     strings = texttool.read_fstrings(data)
     names = texttool.name_table(strings)
     error = ValueError("unsupported Voiceover layout: " + str(asset))
-    if not {"Assets", "MapProperty", "SoftObjectPath", "NameProperty"} <= set(names):
+    if not {"DialogRuntimeData", "NameToAsset_AssetContainer", "Voiceover"} <= set(names):
         raise error
 
     # The summary stores name count/offset followed by soft path count/offset.
@@ -20,6 +20,11 @@ def bindings(asset):
     if summary < 0:
         raise error
     count, offset = struct.unpack_from("<II", data, summary + 8)
+    # Unreal omits a default empty Assets map and its property types.
+    if not count and "Assets" not in names:
+        return {}
+    if not {"Assets", "MapProperty", "SoftObjectPath", "NameProperty"} <= set(names):
+        raise error
     events = []
     for i in range(count):
         package, pn, obj, on, sub = struct.unpack_from("<5I", data, offset + i * 20)
@@ -33,6 +38,8 @@ def bindings(asset):
                       0, 2, names.index("NameProperty"), 0)
     start = data.find(tag, offset + count * 20)
     if start < 0:
+        if not count:
+            return {}
         raise error
     size, flags, removed, rows = struct.unpack_from("<IBII", data, start + 68)
     if flags != 8 or removed or size != 8 + 12 * rows:

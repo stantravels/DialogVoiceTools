@@ -1,8 +1,7 @@
 """Build and assign localized face animations for the dialog's speaking NPCs."""
 import hashlib
 import json
-import shutil
-import tempfile
+import subprocess
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,6 +78,11 @@ def _entries(existing, slots):
     return result
 
 
+def saved_slots(saved):
+    locales = {locale: language for language, locale in wwise_read.WWISE_TO_TABLE_LANGUAGE.items()}
+    return {sid: {locales[locale]: path for locale, path in row.items()} for sid, row in saved.items()}
+
+
 def _table_update(table, slots):
     """Keep already assigned paths without round-tripping Unreal's Python map."""
     language_names = wwise_read.WWISE_TO_TABLE_LANGUAGE
@@ -91,18 +95,25 @@ def _table_update(table, slots):
            for sid, row in expected.items() for language, path in row.items()):
         return None, saved
     # The saved package is authoritative. Some saved maps are incomplete in Python after restart.
-    wwise_names = {locale: language for language, locale in language_names.items()}
-    original = {sid: {wwise_names[locale]: path for locale, path in row.items()} for sid, row in saved.items()}
-    payload = _entries(_entries({}, original), slots)
+    original = saved_slots(saved)
+    conflicts = [f"{sid} / {language}\n{saved[sid][language]} -> {target}"
+                 for sid, row in expected.items() for language, target in row.items()
+                 if language in saved.get(sid, {}) and saved[sid][language] != target]
+    if conflicts:
+        editor_build.confirm_changes("Replace FaceAnimation bindings?", conflicts)
+        log.summary(f"Approved replacements: {len(conflicts)}.")
     merged = {sid: saved.get(sid, {}) | expected.get(sid, {}) for sid in saved.keys() | expected.keys()}
+    for sid, row in slots.items():
+        original.setdefault(sid, {}).update(row)
+    payload = _entries({}, original)
     return payload, merged
 
 
-def _plan(mod, sid, content, rows):
+def _plan(mod, sid, content, rows, partial=False):
     languages_names = wwise_read.WWISE_TO_TABLE_LANGUAGE
     texts = {key: value for asset in texttool.find_topic_assets(content)
              for key, value in texttool.phrase_texts(asset).items()}
-    if not texts:
+    if not texts and not partial:
         raise RuntimeError("No saved TextTool strings found")
     speakers = _speakers(row["phrase"] for row in rows)
     all_speakers = _speakers(dialog.load_dialog(mod, sid)["phrases"])
@@ -128,7 +139,11 @@ def _plan(mod, sid, content, rows):
             _enum(language)
             transcript = texts.get(phrase["text_sid"], {}).get(languages_names[language], "")
             if not transcript.strip():
-                raise RuntimeError("No saved TextTool text for %s / %s" % (phrase["sid"], language))
+                message = "No saved TextTool text for %s / %s" % (phrase["sid"], language)
+                if partial:
+                    log.summary("Skipped: " + message)
+                    continue
+                raise RuntimeError(message)
             tag = languages_names[language][:2].upper()
             name = "AS_FAC_%s_%s" % (tag, phrase["sid"])
             package = base + "/" + name
@@ -136,6 +151,8 @@ def _plan(mod, sid, content, rows):
             version = "dvt-face-v2-laugh-sustained" if lip_cues.is_laugh(transcript) else "dvt-face-v2"
             if lip_cues.is_laugh(transcript) and any(key in face[2] for key in ("smile", "browsraise")):
                 version = "dvt-face-v3-laugh-expression"
+            if "[" in transcript and lip_cues.speech_text(transcript):
+                version = "dvt-face-v3-mixed-speech"
             signature = hashlib.sha256(json.dumps(
                 [version, data, transcript, language, face[-1]], ensure_ascii=False
             ).encode("utf-8")).hexdigest()
@@ -149,20 +166,17 @@ def _backup_updated_clips(mod, sid, content, pending):
     packages = [job.package for job in pending if job.clip is not None]
     if not packages:
         return
-    base = paths.output_dir(mod, sid) / "lip-sync-backups"
-    base.mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix="clips-", dir=base))
+    files = []
     for package in packages:
         progress.checkpoint()
         local = content / package.removeprefix("/" + mod + "/")
-        for suffix in (".uasset", ".uexp", ".ubulk"):
-            source = local.with_suffix(suffix)
-            if suffix == ".uasset" or source.is_file():
-                shutil.copy2(source, folder / source.name)
+        files.append(local.with_suffix(".uasset"))
+    folder = editor_build.backup_files(mod, sid, files, "lip-sync-backups")
     log.info("Backed up %d existing lip sync clips: %s" % (len(packages), folder))
+    return folder
 
 
-def _prepare_cues(exe, pending):
+def _prepare_cues(exe, pending, partial=False):
     with ThreadPoolExecutor(max_workers=4) as executor, progress.scope(len(pending), "Preparing audio cues"):
         futures = [executor.submit(lip_cues.prepare, exe, job.source, job.language, job.transcript)
                    for job in pending]
@@ -173,11 +187,24 @@ def _prepare_cues(exe, pending):
                 while wait((future,), timeout=0.1).not_done:
                     progress.checkpoint()
                 progress.checkpoint()
-                cues.append(future.result())
+                try:
+                    cues.append(future.result())
+                except (ValueError, RuntimeError, subprocess.TimeoutExpired, KeyError) as exc:
+                    if not partial or isinstance(exc, progress.Cancelled):
+                        raise
+                    job = pending[index - 1]
+                    message = f"Skipped: {job.phrase} / {job.language} | {exc}"
+                    log.warning(message)
+                    if sum(item is None for item in cues) < 10:
+                        log.summary(message[:240])
+                    cues.append(None)
         except Exception:
             for future in futures:
                 future.cancel()
             raise
+    skipped = cues.count(None)
+    if skipped > 10:
+        log.summary(f"{skipped - 10} more skipped recordings. See Output Log.")
     return cues
 
 
@@ -188,28 +215,35 @@ def build(mod, sid, languages, blueprint_path=None, partial=False):
     if not any(row["phrase"]["speaker"] != PLAYER for row in rows):
         raise RuntimeError("No voiced NPC phrases to build.")
     exe = lip_cues.executable()
-    faces, jobs = _plan(mod, sid, content, rows)
+    faces, jobs = _plan(mod, sid, content, rows, partial)
     table = editor_build.RuntimeTable(blueprint, content, "FaceAnimation", "voice_localized_assets_container")
-    slots = {}
-    for job in jobs:
-        slots.setdefault(job.phrase, {})[job.language] = job.object_path
-    payload, expected = _table_update(table, slots)
     pending = [job for job in jobs if job.needs_build]
-    updates = sum(job.clip is not None for job in pending)
-    log.info("Preparing lip sync for %s: %d new, %d to update, %d reusable."
-             % (", ".join(faces), len(pending) - updates, updates, len(jobs) - len(pending)))
     written = 0
     try:
         progress.step("Preparing audio cues")
-        cues = _prepare_cues(exe, pending)
+        cues = _prepare_cues(exe, pending, partial)
+        if len(cues) != len(pending):
+            raise RuntimeError("Incomplete audio cue results.")
+        skipped = {(job.phrase, job.language) for job, cue in zip(pending, cues) if cue is None}
+        jobs = [job for job in jobs if (job.phrase, job.language) not in skipped]
+        if not jobs:
+            raise RuntimeError("No usable NPC recordings to build.")
+        pending = [job for job in jobs if job.needs_build]
+        cues = [cue for cue in cues if cue is not None]
+        updates = sum(job.clip is not None for job in pending)
+        slots = {}
+        for job in jobs:
+            slots.setdefault(job.phrase, {})[job.language] = job.object_path
+        payload, expected = _table_update(table, slots)
         progress.step("Backing up and saving animation clips")
-        _backup_updated_clips(mod, sid, content, pending)
+        backup = _backup_updated_clips(mod, sid, content, pending)
         with progress.scope(len(pending), "Saving animation clips"):
             for index, (job, (times, weights, method)) in enumerate(zip(pending, cues), 1):
                 progress.step(f"Saving clip {index}/{len(pending)} — {job.phrase} ({job.language})")
                 face = faces[job.speaker]
                 clip = face_animation.build(job.package, job.signature, face, job.source["seconds"],
-                                            times, weights, job.clip, laugh=lip_cues.is_laugh(job.transcript))
+                                            times, weights, job.clip, laugh=lip_cues.is_laugh(job.transcript),
+                                            backup=backup, label=f"{job.phrase} ({job.language})")
                 if clip.get_path_name() != job.object_path:
                     raise RuntimeError("Unexpected saved lip sync asset path: " + clip.get_path_name())
                 written += 1

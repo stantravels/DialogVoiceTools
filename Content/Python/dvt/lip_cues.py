@@ -1,19 +1,20 @@
 """Prepare animation frame weights from Rhubarb cues or nonverbal audio."""
-import array
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
-import wave
 from pathlib import Path
 
-from . import RHUBARB_EXE
+from . import RHUBARB_EXE, audio
 
 FPS = 60
 SHAPES = "ABCDEFGX"
 SPEECH_SIGMA = 0.045
 NONVERBAL_SIGMA = 0.120
+EMOTION_TAGS = {"laughs": "laugh", "сміється": "laugh"}
+BRACKET_CUE = re.compile(r"\[([^\[\]]+)\]")
 
 
 def executable():
@@ -31,7 +32,7 @@ def _speech(exe, path, language, transcript, times, duration):
             text = Path(temp) / "transcript.txt"
             text.write_text(transcript, encoding="utf-8")
             command.extend(["-d", str(text)])
-        command.append(path)
+        command.append(audio.rhubarb_input(path, temp))
         result = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace",
                                 timeout=120, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if result.returncode:
@@ -96,17 +97,30 @@ def _speech_weights(cues, times, duration):
     return result
 
 
+def speech_text(transcript):
+    text = re.sub(r"\s+", " ", BRACKET_CUE.sub(" ", transcript)).strip()
+    return text if any(ch.isalnum() for ch in text) else ""
+
+
+def emotion_tag(transcript):
+    """Use the first recognized cue only when no spoken text remains."""
+    if speech_text(transcript):
+        return None
+    for match in BRACKET_CUE.finditer(transcript):
+        emotion = EMOTION_TAGS.get(match.group(1).strip().casefold())
+        if emotion:
+            return emotion
+    return None
+
+
 def is_laugh(transcript):
-    return transcript.strip().casefold() in {"[laughs]", "[сміється]"}
+    return emotion_tag(transcript) == "laugh"
 
 
 def _nonverbal(path, times, duration, *, laugh=False):
-    with wave.open(path, "rb") as wav:
-        channels = wav.getnchannels()
-        rate = wav.getframerate()
-        if wav.getsampwidth() != 2:
-            raise RuntimeError("Nonverbal lip sync expects a 16-bit PCM WAV: " + path)
-        samples = array.array("h", wav.readframes(wav.getnframes()))
+    info = audio.wav_info(path)
+    channels, rate = info["channels"], info["rate"]
+    samples = audio.pcm16(path, info)
     levels = []
     for at in times:
         start = max(0, int((at - 0.02) * rate)) * channels
@@ -156,9 +170,10 @@ def prepare(exe, source, language, transcript):
     path = source["path"]
     if is_laugh(transcript):
         return times, _nonverbal(path, times, duration, laugh=True), "smoothed open-mouth laugh"
-    elif transcript.lstrip().startswith("["):
+    speech = speech_text(transcript)
+    if not speech and transcript.lstrip().startswith("["):
         return times, _nonverbal(path, times, duration), "smoothed nonverbal envelope"
-    weights, count = _speech(exe, path, language, transcript, times, duration)
+    weights, count = _speech(exe, path, language, speech, times, duration)
     if not any(value > 0.05 for frame in weights for shape, value in frame.items() if shape != "X"):
         raise RuntimeError("Rhubarb detected no speech: " + path)
     return times, weights, "%d Rhubarb cues, smoothed" % count

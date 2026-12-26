@@ -7,6 +7,7 @@ TITLES = {
     "build_voiceover": "Build Voiceover",
     "build_lip_sync": "Build Lip Sync",
     "configure_lip_donors": "Configure Lip Sync Donors",
+    "cleanup": "Clean Up Deleted Phrases",
 }
 
 

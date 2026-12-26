@@ -1,9 +1,34 @@
 """Validate the complete SID-to-event mapping before creating Voiceover."""
+import json
+import math
 import struct
 from collections import defaultdict
 from time import perf_counter
 
 from . import audio, dialog, log, paths, progress, wwise_read
+
+
+def _bank_duration(project, sid, language):
+    """Only compare fixed-duration events from the matching localized Windows bank."""
+    relative = f"GeneratedSoundBanks/Windows/Event/{language}/{sid}.json"
+    for base in (paths.stalker2_root() / "S2_WwiseProject", project.parent):
+        path = base / relative
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            events = [event for bank in data["SoundBanksInfo"]["SoundBanks"]
+                      if bank.get("Language") == language for event in bank.get("Events", [])
+                      if event.get("Name") == sid]
+            if len(events) != 1 or events[0].get("DurationType") != "OneShot":
+                return None
+            low, high = float(events[0]["DurationMin"]), float(events[0]["DurationMax"])
+            if low == high and math.isfinite(low) and low > 0:
+                return low
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            log.warning("Cannot read SoundBank duration: " + str(path))
+        return None
+    return None
 
 
 def _read_sources(event, languages, skipped):
@@ -60,7 +85,7 @@ def _validate(mod, sid, languages, partial=False):
     assets = wwise_read.ue_event_assets(paths.mod_dir(mod) / "Content")
     checking = perf_counter()
 
-    rows, errors, skipped = [], [], []
+    rows, errors, skipped, mismatches = [], [], [], []
     progress.step("Checking phrase matches and localized WAV files")
     for phrase in info["phrases"]:
         progress.checkpoint()
@@ -92,7 +117,15 @@ def _validate(mod, sid, languages, partial=False):
         if problems:
             errors.extend("%s | %s" % (name, problem) for problem in problems)
         elif sources:
+            for language, source in sources.items():
+                duration = _bank_duration(project, name, language)
+                if duration is not None and abs(duration - source["seconds"]) > 0.05:
+                    mismatches.append(f"{name} / {language} | WAV {source['seconds']:.3f}s, bank {duration:.3f}s")
             rows.append({"phrase": phrase, "event": event["name"], "asset": imported[0], "sources": sources})
+    if mismatches:
+        for message in mismatches:
+            log.warning("Duration mismatch: " + message)
+        log.summary(f"WAV / SoundBank duration mismatches: {len(mismatches)}. See Output Log.")
     if skipped:
         for item in skipped:
             log.warning("Skipped: " + item)

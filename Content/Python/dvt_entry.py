@@ -113,6 +113,15 @@ def check_lip_donors(args, source):
 
 
 @command
+def cleanup(args, source):
+    if len(args) != 3 or "unreal" not in sys.modules:
+        log.error("Run Clean Up Deleted Phrases from the Dialog Blueprint menu.")
+        return 2
+    from dvt import editor_build
+    return editor_build.cleanup(*args)
+
+
+@command
 def build_voiceover(args, source):
     inputs = _build_args(args, "build_voiceover")
     if inputs is None:

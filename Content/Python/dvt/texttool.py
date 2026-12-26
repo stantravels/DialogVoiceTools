@@ -8,6 +8,11 @@ import struct
 from pathlib import Path
 
 CLASS_MARKER = b"DialogModTextToolAsset"
+TEXT_TRANSLATION = str.maketrans({
+    "\u00a0": " ", "\u202f": " ", "\u2007": " ",
+    "\u00ad": None, "\u200b": None, "\u200c": None, "\u200d": None,
+    "\u2060": None, "\ufeff": None, "\u200e": None, "\u200f": None,
+})
 
 
 def read_fstrings(data):
@@ -29,6 +34,8 @@ def read_fstrings(data):
                     text = raw.decode("utf-16-le")
                 except UnicodeDecodeError:
                     text = None
+                if text:
+                    text = text.translate(TEXT_TRANSLATION)
                 if text and all(ch.isprintable() or ch in "\r\n\t" for ch in text):
                     out.append((i, text))
                     i += 4 - 2 * n
