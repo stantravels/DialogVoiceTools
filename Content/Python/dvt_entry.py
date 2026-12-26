@@ -60,7 +60,16 @@ def check(args, source):
         log.error("usage: check MOD DIALOG_SID [WwiseLanguage ...]")
         return 2
     from dvt import voice_check
-    return voice_check.run(args[0], args[1], args[2:] or ["English(US)"])
+    languages, partial = _language_options(args[2:], ["English(US)"])
+    return voice_check.run(args[0], args[1], languages, partial)
+
+
+def _language_options(options, defaults):
+    partial = "--partial" in options
+    languages = [item for item in options if item != "--partial"] or defaults
+    if partial and any(lang not in ("English(US)", "Ukrainian(UA)") for lang in languages):
+        raise ValueError("Partial builds require English(US) or Ukrainian(UA)")
+    return languages, partial
 
 
 def _build_args(args, name):
@@ -75,7 +84,8 @@ def _build_args(args, name):
     if options and options[0].startswith("/"):
         blueprint = options[0]
         options = options[1:]
-    return args[0], args[1], options or ["English(US)", "Ukrainian(UA)"], blueprint
+    languages, partial = _language_options(options, ["English(US)", "Ukrainian(UA)"])
+    return args[0], args[1], languages, blueprint, partial
 
 
 @command

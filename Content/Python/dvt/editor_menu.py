@@ -4,6 +4,38 @@ import unreal
 from . import log, paths
 
 
+if "DvtLanguageForm" not in globals():
+    @unreal.uclass()
+    class DvtLanguageForm(unreal.Object):
+        partial = unreal.uproperty(bool, meta={
+            'DisplayName': 'Skip unvoiced lines', 'Category': 'Languages',
+            'ToolTip': 'Allow missing events or recordings. Invalid events and conflicting bindings still block builds.',
+        })
+        english = unreal.uproperty(bool, meta={"DisplayName": "English (US)", "Category": "Languages"})
+        ukrainian = unreal.uproperty(bool, meta={"DisplayName": "Ukrainian (UA)", "Category": "Languages"})
+
+
+def _choose_languages(command):
+    from . import result_dialog
+    from .wwise_read import WWISE_TO_TABLE_LANGUAGE
+
+    form = unreal.new_object(DvtLanguageForm)
+    form.set_editor_property("english", True)
+    form.set_editor_property("ukrainian", command != "check")
+    options = unreal.EditorDialogLibraryObjectDetailsViewOptions(
+        show_object_name=False, allow_search=False, min_width=420, min_height=200,
+    )
+    while unreal.EditorDialog.show_object_details_view(result_dialog.TITLES[command], form, options):
+        selected = [lang for lang, field in WWISE_TO_TABLE_LANGUAGE.items()
+                    if form.get_editor_property(field.lower())]
+        if selected:
+            if form.get_editor_property('partial'):
+                selected.append('--partial')
+            return selected
+        result_dialog.notify("Dialog Voice Tools", "Select at least one language.", success=False)
+    return []
+
+
 def _selected_dialog(context):
     browser = unreal.ToolMenus.find_context(context, unreal.ContentBrowserAssetContextMenuContext)
     if browser is None:
@@ -51,6 +83,11 @@ if "DvtDialogEntry" not in globals():
             args = [command, mod, sid]
             if command.startswith("build_"):
                 args.append(blueprint.get_path_name())
+            if command in ("check", "build_voiceover", "build_lip_sync"):
+                languages = _choose_languages(command)
+                if not languages:
+                    return
+                args.extend(languages)
             dvt_entry.main(args, source="asset context menu")
 
 
@@ -61,7 +98,7 @@ def register():
     section = "GetAssetActions"
     menus.remove_section(menu_name, "DvtBuildActions")
     for command, name, label, tip in (
-        ("check", "DvtCheckDialog", "Check Dialog", "Check English voice sources (DVT:)."),
+        ("check", "DvtCheckDialog", "Check Dialog", "Check voice sources for the selected languages (DVT:)."),
         ("configure_lip_donors", "DvtConfigureLipDonors", "Configure Lip Sync Donors", "Select the NPC head mesh and donor clips, validate and save."),
         ("check_lip_donors", "DvtCheckLipDonors", "Check Lip Sync Donors", "Check the selected facial clips and head Skeleton."),
         ("build_voiceover", "DvtBuildVoiceover", "Build Voiceover", "Verify and assign the dialog's Wwise events."),

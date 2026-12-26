@@ -1,16 +1,19 @@
 """Validate the complete SID-to-event mapping before creating Voiceover."""
 import struct
 from collections import defaultdict
+from time import perf_counter
 
 from . import audio, dialog, log, paths, progress, wwise_read
 
 
-def _read_sources(event, languages):
+def _read_sources(event, languages, skipped):
     sources, errors = {}, []
     for language in languages:
         path = event["files"].get(language)
         if language in event["duplicate_languages"]:
             errors.append("multiple Wwise sources for " + language)
+        elif skipped is not None and not path:
+            skipped.append(language)
         elif not path:
             errors.append("no Wwise source WAV for " + language)
         else:
@@ -18,6 +21,11 @@ def _read_sources(event, languages):
                 seconds = audio.duration(path)
                 if seconds <= 0:
                     raise ValueError("empty WAV")
+            except FileNotFoundError as exc:
+                if skipped is None:
+                    errors.append("cannot read %s WAV %s (%s)" % (language, path, exc))
+                else:
+                    skipped.append(language)
             except (OSError, ValueError, struct.error) as exc:
                 errors.append("cannot read %s WAV %s (%s)" % (language, path, exc))
             else:
@@ -25,13 +33,14 @@ def _read_sources(event, languages):
     return sources, errors
 
 
-def validate(mod, sid, languages):
+def validate(mod, sid, languages, partial=False):
     """Return checked rows and blocking errors. Callers must require zero errors before writing."""
     with progress.scope(4, "Checking dialog"):
-        return _validate(mod, sid, languages)
+        return _validate(mod, sid, languages, partial)
 
 
-def _validate(mod, sid, languages):
+def _validate(mod, sid, languages, partial=False):
+    started = perf_counter()
     progress.step("Reading saved dialog")
     info = dialog.load_dialog(mod, sid)
     if not info["phrases"]:
@@ -43,17 +52,23 @@ def _validate(mod, sid, languages):
     names = {phrase["sid"] for phrase in info["phrases"]}
     events = defaultdict(list)
     progress.step("Reading Wwise project")
+    reading = perf_counter()
     for event in wwise_read.voice_events(project, names, strict=True):
         events[event["name"]].append(event)
+    scanning = perf_counter()
     progress.step("Finding imported audio events")
     assets = wwise_read.ue_event_assets(paths.mod_dir(mod) / "Content")
+    checking = perf_counter()
 
-    rows, errors = [], []
+    rows, errors, skipped = [], [], []
     progress.step("Checking phrase matches and localized WAV files")
     for phrase in info["phrases"]:
         progress.checkpoint()
         name = phrase["sid"]
         matches = events[name]
+        if partial and not matches and not assets.get(name):
+            skipped.append(f"{name} | missing Wwise event")
+            continue
         if len(matches) != 1:
             reason = "expected exactly one Wwise Event named %r (generated phrase SID from CFG), found %d" % (
                 name, len(matches)
@@ -69,26 +84,42 @@ def _validate(mod, sid, languages):
                             % (name, len(imported)))
         sources = {}
         if not event["problems"]:
-            sources, source_errors = _read_sources(event, languages)
+            missing = [] if partial else None
+            sources, source_errors = _read_sources(event, languages, missing)
+            if missing:
+                skipped.append(f"{name} | missing WAV: {', '.join(missing)}")
             problems.extend(source_errors)
         if problems:
             errors.extend("%s | %s" % (name, problem) for problem in problems)
-        else:
+        elif sources:
             rows.append({"phrase": phrase, "event": event["name"], "asset": imported[0], "sources": sources})
+    if skipped:
+        for item in skipped:
+            log.warning("Skipped: " + item)
+        preview = "\n".join(skipped[:10])
+        if len(skipped) > 10:
+            preview += "\nSee Output Log for the full list."
+        log.summary(f"Skipped phrases or languages: {len(skipped)}. Existing bindings are retained.\n{preview}")
+    finished = perf_counter()
+    log.info("Validation timing for %s / %s (seconds) | dialog %.2f | Wwise %.2f | "
+             "imported events %.2f | phrase matches and WAV %.2f | total %.2f"
+             % (mod, sid, reading - started, scanning - reading, checking - scanning,
+                finished - checking, finished - started))
     return rows, errors
 
 
-def run(mod, sid, languages):
+def run(mod, sid, languages, partial=False):
     progress.step("Checking Wwise events and source audio")
     log.info("%s / %s | matching Wwise Event names to generated phrase SIDs from CFG | %s"
              % (mod, sid, ", ".join(languages)))
-    rows, errors = validate(mod, sid, languages)
+    rows, errors = validate(mod, sid, languages, partial)
     for row in rows:
         sources = ", ".join("%s %.3f s" % (lang, source["seconds"]) for lang, source in row["sources"].items())
         log.info("%s | %s | %s" % (row["phrase"]["sid"], row["asset"], sources))
     for error in errors:
         log.error(error)
-    log.summary("Matched phrases: %d. Languages checked: %s." % (len(rows), ", ".join(languages)))
+    counts = ", ".join(f"{lang}: {sum(lang in row['sources'] for row in rows)}" for lang in languages)
+    log.summary("Matched phrases: %d. WAV files verified by language: %s." % (len(rows), counts))
     if errors:
         log.summary("Blocking issues: %d." % len(errors))
         log.error("Voice check failed. Fix the errors before building.")

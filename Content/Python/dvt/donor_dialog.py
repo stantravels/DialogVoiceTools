@@ -24,12 +24,17 @@ if "DvtLipDonorsForm" not in globals():
         })
 
 
-def _save(file, head, clips):
+def _save(file, settings):
+    if not settings:
+        file.unlink(missing_ok=True)
+        return
+    config = {"speakers": {name: {"head_mesh": head, "clips": clips}
+                           for name, (head, clips) in settings.items()}}
     file.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=file.parent,
                                      suffix=".tmp", delete=False) as handle:
         staged = Path(handle.name)
-        json.dump({"head_mesh": head, "clips": clips}, handle, indent=2, ensure_ascii=False)
+        json.dump(config, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
     try:
         staged.replace(file)
@@ -39,15 +44,29 @@ def _save(file, head, clips):
 
 def configure(mod, sid):
     info = dialog.load_dialog(mod, sid)
-    speaker = lip_build._speaker(info["phrases"])
+    speakers = lip_build._speakers(info["phrases"])
     sid = info["sid"]
     file = face_animation.settings_path(mod, sid)
-    form = unreal.new_object(DvtLipDonorsForm)
     try:
-        head, clips = face_animation._settings(mod, sid)
+        settings = face_animation.read_settings(mod, sid, speakers)
     except RuntimeError as exc:
         result_dialog.notify("Invalid Lip Sync Donor Settings", str(exc), success=False)
-        head, clips = None, []
+        return 1
+    for speaker in speakers:
+        if not _configure_speaker(mod, sid, speaker, settings):
+            return 0
+    _save(file, settings)
+    reset = not settings
+    result_dialog.notify("Lip Sync Donors Reset" if reset else "Lip Sync Donors Saved",
+                         "\n".join(f"{name}: {len(settings[name][1])} manual clips" if name in settings
+                                   and settings[name][1] else f"{name}: automatic donor search"
+                                   for name in speakers), success=True)
+    return 0
+
+
+def _configure_speaker(mod, sid, speaker, settings):
+    form = unreal.new_object(DvtLipDonorsForm)
+    head, clips = settings.get(speaker, (None, []))
     form.set_editor_property("head_mesh", head or "")
     form.set_editor_property("clips", clips or ["", ""])
     options = unreal.EditorDialogLibraryObjectDetailsViewOptions(
@@ -66,23 +85,14 @@ def configure(mod, sid):
             if not head_reference:
                 if clips:
                     raise ValueError("NPC Head Mesh is required when manual donor clips are specified.")
-                file.unlink(missing_ok=True)
-                log.info("Lip sync donor settings reset to automatic search: " + str(file))
-                result_dialog.notify("Lip Sync Donors Reset",
-                                     f"{speaker}\nAutomatic donor search will be used.",
-                                     success=True)
-                return 0
+                settings.pop(speaker, None)
+                return True
             head = face_animation._asset_path(head_reference)
             face_animation.palette(speaker, mod, sid, donor_settings=(head, clips))
-            _save(file, head, clips)
+            settings[speaker] = (head, clips)
         except (ValueError, RuntimeError, OSError) as exc:
             log.warning(str(exc))
             result_dialog.notify("Lip Sync Donors — Cannot Save", str(exc), success=False)
             continue
-        log.info("Lip sync donor settings saved: " + str(file))
-        selection = f"{len(clips)} manual clips" if clips else "automatic donor search"
-        result_dialog.notify("Lip Sync Donors Saved",
-                             f"{speaker}\nHead Skeleton and donor clips validated ({selection}).",
-                             success=True)
-        return 0
-    return 0
+        return True
+    return False

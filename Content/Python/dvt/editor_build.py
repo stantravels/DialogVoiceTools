@@ -4,10 +4,12 @@ import unreal
 from . import inspection, log, paths, progress, voice_check
 
 
-def prepare(mod, sid, languages, blueprint_path=None):
+def prepare(mod, sid, languages, blueprint_path=None, partial=False):
     if unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_game_world() is not None:
         raise RuntimeError("Stop PIE before building")
-    rows, errors = voice_check.validate(mod, sid, languages)
+    rows, errors = voice_check.validate(mod, sid, languages, partial)
+    if not rows and not errors:
+        errors.append("No voiced phrases to build.")
     if errors:
         log.summary("Validated phrases: %d. Blocking issues: %d." % (len(rows), len(errors)))
         for error in errors:
@@ -88,9 +90,9 @@ class RuntimeTable:
             raise
 
 
-def voiceover(mod, sid, languages, blueprint_path=None):
+def voiceover(mod, sid, languages, blueprint_path=None, partial=False):
     progress.step("Checking Wwise events and source audio")
-    blueprint, content, rows = prepare(mod, sid, languages, blueprint_path)
+    blueprint, content, rows = prepare(mod, sid, languages, blueprint_path, partial)
     progress.step("Preparing Voiceover bindings")
     table = RuntimeTable(blueprint, content, "Voiceover", "assets")
     payload = table.values()
@@ -112,7 +114,8 @@ def voiceover(mod, sid, languages, blueprint_path=None):
     saved = inspection.bindings(table.file)
     if len(saved) != len(payload) or any(saved.get(row["phrase"]["sid"]) != row["event"] for row in rows):
         raise RuntimeError("Saved Voiceover failed verification: " + table.package)
-    log.summary("Voiceover saved and verified: %d phrases.\nNew bindings: %d. Existing bindings: %d.\n"
-                "Languages checked: %s." % (len(rows), added, len(rows) - added, ", ".join(languages)))
+    log.summary("Voiceover saved and verified: %d phrases processed, %d bindings in the table.\n"
+                "New bindings: %d. Existing bindings processed: %d.\n"
+                "Languages checked: %s." % (len(rows), len(saved), added, len(rows) - added, ", ".join(languages)))
     log.info("Voiceover table: " + table.package)
     return 0

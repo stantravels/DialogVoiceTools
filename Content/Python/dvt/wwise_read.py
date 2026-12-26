@@ -27,31 +27,55 @@ def _contains_any(path, needles):
     return any(n in data for n in needles)
 
 
-def _sounds(project, wanted_ids=None, *, strict=False):
-    """{sound_id: {name, mixer, workunit, sources: [{language, file}]}}; wanted_ids skips unrelated files."""
-    sounds = {}
-    needles = [i.encode("ascii") for i in wanted_ids] if wanted_ids else None
-    for index, wwu in enumerate((project / "Actor-Mixer Hierarchy").rglob("*.wwu")):
+# Keep compact records, never the full XML trees or the results of WAV checks.
+_work_units = {}
+
+
+def _records(project, folder, parser, needles, strict):
+    directory = project / folder
+    cache = _work_units.setdefault(directory, {})
+    files = sorted(directory.rglob("*.wwu"))
+    for removed in cache.keys() - set(files):
+        del cache[removed]
+    for index, path in enumerate(files):
         if index % 16 == 0:
             progress.checkpoint()
-        if not strict and not _contains_any(wwu, needles):
+        if not strict and not _contains_any(path, needles):
             continue
-        try:
-            root = ET.parse(wwu).getroot()
-        except ET.ParseError:
-            if strict:
-                raise
-            continue
-        parents = {child: parent for parent in root.iter() for child in parent}
-        for node in root.iter("Sound"):
-            parent = parents.get(node)
-            while parent is not None and parent.tag not in ("ActorMixer", "WorkUnit"):
-                parent = parents.get(parent)
-            sources = [{"language": src.findtext("Language"), "file": src.findtext("AudioFile")}
-                       for src in node.iter("AudioFileSource")]
-            sounds[node.get("ID")] = {"name": node.get("Name"), "workunit": str(wwu.relative_to(project)),
-                                      "mixer": parent.get("Name") if parent is not None and parent.tag == "ActorMixer" else None,
-                                      "sources": sources}
+        stat = path.stat()
+        stamp = stat.st_mtime_ns, stat.st_size, stat.st_ctime_ns
+        cached = cache.get(path)
+        if cached is None or cached[0] != stamp:
+            try:
+                records = parser(ET.parse(path).getroot(), project, path)
+            except ET.ParseError:
+                if strict:
+                    raise
+                continue
+            cache[path] = stamp, records
+        yield cache[path][1]
+
+
+def _sound_records(root, project, wwu):
+    sounds = {}
+    parents = {child: parent for parent in root.iter() for child in parent}
+    for node in root.iter("Sound"):
+        parent = parents.get(node)
+        while parent is not None and parent.tag not in ("ActorMixer", "WorkUnit"):
+            parent = parents.get(parent)
+        sources = [{"language": src.findtext("Language"), "file": src.findtext("AudioFile")}
+                   for src in node.iter("AudioFileSource")]
+        sounds[node.get("ID")] = {"name": node.get("Name"), "workunit": str(wwu.relative_to(project)),
+                                  "mixer": parent.get("Name") if parent is not None and parent.tag == "ActorMixer" else None,
+                                  "sources": sources}
+    return sounds
+
+
+def _sounds(project, wanted_ids=None, *, strict=False):
+    needles = [i.encode("ascii") for i in wanted_ids] if wanted_ids else None
+    sounds = {}
+    for records in _records(project, "Actor-Mixer Hierarchy", _sound_records, needles, strict):
+        sounds.update(records)
     return sounds
 
 
@@ -69,6 +93,21 @@ def _event_folder(parents, node, project, wwu):
     return "/".join(folder + [n for n in names if n not in folder])
 
 
+def _event_records(root, project, wwu):
+    found = []
+    parents = {child: parent for parent in root.iter() for child in parent}
+    for ev in root.iter("Event"):
+        name = ev.get("Name")
+        targets = []
+        for action in ev.iter("Action"):
+            for ref in action.iter("Reference"):
+                obj = ref.find("ObjectRef")
+                if ref.get("Name") == "Target" and obj is not None:
+                    targets.append(obj.get("ID", ""))
+        found.append((name, _event_folder(parents, ev, project, wwu), targets))
+    return found
+
+
 def voice_events(wwproj, names=None, *, strict=False):
     """[{name, wwise_path, sound, mixer, files: {Language: path}, problems: []}] for events whose
     target is a Sound with language sources (voice). names limits to these event names (fast path:
@@ -80,29 +119,8 @@ def voice_events(wwproj, names=None, *, strict=False):
     originals = originals_dir(wproj)
     needles = [('Name="%s"' % n).encode("utf-8") for n in names] if names else None
     found = []
-    for index, wwu in enumerate(sorted((project / "Events").rglob("*.wwu"))):
-        if index % 16 == 0:
-            progress.checkpoint()
-        if not strict and not _contains_any(wwu, needles):
-            continue
-        try:
-            root = ET.parse(wwu).getroot()
-        except ET.ParseError:
-            if strict:
-                raise
-            continue
-        parents = {child: parent for parent in root.iter() for child in parent}
-        for ev in root.iter("Event"):
-            name = ev.get("Name")
-            if names is not None and name not in names:
-                continue
-            targets = []
-            for action in ev.iter("Action"):
-                for ref in action.iter("Reference"):
-                    obj = ref.find("ObjectRef")
-                    if ref.get("Name") == "Target" and obj is not None:
-                        targets.append(obj.get("ID", ""))
-            found.append((name, _event_folder(parents, ev, project, wwu), targets))
+    for records in _records(project, "Events", _event_records, needles, strict):
+        found.extend(record for record in records if names is None or record[0] in names)
     if not found:
         return []
     sounds = _sounds(project, {t for _, _, ts in found for t in ts} if names else None, strict=strict)

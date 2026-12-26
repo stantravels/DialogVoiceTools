@@ -4,7 +4,7 @@ Pure standard library: numpy in Zone Kit's Python does not import (probe 2026-12
 """
 from pathlib import Path
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 INIT_DONE = False  # set by init_unreal.py when Zone Kit runs it at editor start
 
 PYTHON_DIR = Path(__file__).resolve().parent.parent          # <plugin>/Content/Python

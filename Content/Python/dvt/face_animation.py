@@ -7,7 +7,7 @@ from collections import Counter
 import unreal
 
 from . import log, paths, progress
-from .lip_cues import FPS
+from .lip_cues import FPS, _ease
 
 LIPS = ("jt_rib_high_ribbon_04", "jt_rib_high_ribbon_05", "jt_rib_low_ribbon_04",
         "jt_rib_low_ribbon_05", "jt_rib_low_ribbon_01", "jt_rib_low_ribbon_08")
@@ -26,6 +26,119 @@ def _mouth_curve(name):
 
 def _curves(clip):
     return set(map(str, unreal.AnimationLibrary.get_animation_curve_names(clip, unreal.RawCurveTrackTypes.RCT_FLOAT)))
+
+
+def _sample_expression(frames, names, curves, track_names, poses, values, feature):
+    """Pick a bilateral donor pose using the named expression channels."""
+    lib = unreal.AnimationLibrary
+    channels = sorted(n for n in curves if feature in n.lower())
+    sides = [[n for n in channels if re.search(r"_" + side + r"(?:0|_|$)", n.lower())]
+             for side in ("l", "r")]
+    if not all(sides):
+        return None
+    indices = [i for i, name in enumerate(names) if feature in name.lower()]
+    tracks = [names[i] for i in indices]
+    best = None
+    for clip, samples in frames:
+        progress.checkpoint()
+        if not set(tracks).issubset(track_names[clip.get_path_name()]):
+            continue
+        if not set(channels).issubset(_curves(clip)):
+            continue
+        for _, _, at in samples[::3]:
+            strength = min(max(abs(lib.get_float_value_at_time(clip, n, at) - values["X"][n])
+                               for n in side) for side in sides)
+            if strength > 0.05 and (best is None or strength > best[0]):
+                best = strength, clip, at
+    if best is None:
+        return None
+    _, clip, at = best
+    pose = poses["X"].copy()
+    if tracks:
+        transforms = lib.get_bone_poses_for_time(clip, tracks, at, False)
+        if len(transforms) != len(tracks):
+            return None
+        for index, transform in zip(indices, transforms):
+            pose[index] = transform
+    poses[feature] = pose
+    values[feature] = {n: lib.get_float_value_at_time(clip, n, at) for n in channels}
+    return clip.get_path_name(), at
+
+
+def _expression_keys(times, duration, feature):
+    keys = []
+    for at in times:
+        fade = _ease(min(at / 0.22, (duration - at) / 0.32))
+        amount = 0.65 * fade if feature == "smile" else 0.32 * fade * _ease((0.95 - at) / 0.55)
+        keys.append({"X": 1.0 - amount, feature: amount})
+    return keys
+
+
+def _blink_window(clip, times, curves):
+    """Find a brief bilateral closure with open eyes on both sides."""
+    read = unreal.AnimationLibrary.get_float_value_at_time
+    sides = {side: [n for n in curves if re.search(r"blink_" + side + r"(?:0|_|$)", n.lower())]
+             for side in ("l", "r")}
+    if not all(sides.values()):
+        return None
+    strength = [min(max(abs(read(clip, name, at)) for name in names)
+                    for names in sides.values()) for at in times]
+    best = None
+    for i in range(4, len(times) - 5):
+        peak = strength[i]
+        if peak < 0.35 or peak < max(strength[i-1:i+2]):
+            continue
+        if max(strength[i-4], strength[i+5]) > peak * 0.2:
+            continue
+        if best is None or peak > best[0]:
+            best = (peak, times[i])
+    return best
+
+
+def _sample_blink(frames, names, curves, track_names, poses, values):
+    blink_curves = sorted(n for n in curves if "blink" in n.lower())
+    indices = [i for i, n in enumerate(names) if "blink" in n.lower()]
+    if not blink_curves:
+        return None
+    best = None
+    for clip, samples in frames:
+        progress.checkpoint()
+        if not all(names[i] in track_names[clip.get_path_name()] for i in indices):
+            continue
+        if not set(blink_curves).issubset(_curves(clip)):
+            continue
+        window = _blink_window(clip, [at for _, _, at in samples], blink_curves)
+        if window and (best is None or window[0] > best[0]):
+            best = (*window, clip)
+    if best is None:
+        return None
+    _, center, clip = best
+    lib = unreal.AnimationLibrary
+    tracks = [names[i] for i in indices]
+    for frame in range(-10, 14):
+        key = f"blink{frame}"
+        at = center + frame / FPS
+        poses[key] = poses["X"].copy()
+        if tracks:
+            transforms = lib.get_bone_poses_for_time(clip, tracks, at, False)
+            for index, transform in zip(indices, transforms):
+                poses[key][index] = transform
+        values[key] = {n: lib.get_float_value_at_time(clip, n, at) for n in blink_curves}
+    return clip.get_path_name(), center
+
+
+def _blink_keys(times, package):
+    """Keep short lines still and vary the first blink deterministically by phrase."""
+    keys = [{"X": 1.0}] * len(times)
+    if len(times) < FPS * 1.5:
+        return keys
+    seed = sum(i * ord(c) for i, c in enumerate(package, 1))
+    center = min(int(FPS * (0.8 + (seed % 80) / 100)), len(times) - 32)
+    while center + 30 < len(times):
+        for offset in range(-10, 14):
+            keys[center + offset] = {f"blink{offset}": 1.0}
+        center += FPS * 3 + seed % FPS
+    return keys
 
 
 def _skeleton(clip):
@@ -62,20 +175,29 @@ def _asset_path(reference):
     return reference
 
 
-def _settings(mod, sid):
+def _donor_set(config):
+    if not isinstance(config, dict) or set(config) - {"head_mesh", "clips"}:
+        raise ValueError("Expected head_mesh and optional clips")
+    head = _asset_path(config["head_mesh"])
+    clips = config.get("clips", [])
+    if not isinstance(clips, list):
+        raise ValueError("clips must be a list of Unreal asset paths")
+    return head, [_asset_path(path) for path in clips]
+
+
+def read_settings(mod, sid, speakers):
     file = settings_path(mod, sid)
     if not file.exists():
-        return None, []
+        return {}
     try:
         config = json.loads(file.read_text(encoding="utf-8-sig"))
-        if not isinstance(config, dict) or set(config) - {"head_mesh", "clips"}:
-            raise ValueError("Expected a JSON object with head_mesh and optional clips")
-        head = _asset_path(config["head_mesh"])
-        clips = config.get("clips", [])
-        if not isinstance(clips, list):
-            raise ValueError("clips must be a list of Unreal asset paths")
-        return head, [_asset_path(path) for path in clips]
-    except (OSError, KeyError, ValueError) as exc:
+        if isinstance(config, dict) and set(config) == {"speakers"}:
+            return {name: _donor_set(data) for name, data in config["speakers"].items()}
+        if len(speakers) != 1:
+            raise ValueError("Legacy donor set has no speaker SID. Back up and move lip-donors.json "
+                             "out of this folder, then use Configure Lip Sync Donors.")
+        return {speakers[0]: _donor_set(config)}
+    except (OSError, KeyError, ValueError, AttributeError) as exc:
         raise RuntimeError(f"Invalid lip donor settings {file}: {exc}") from exc
 
 
@@ -134,8 +256,8 @@ def _load_donors(speaker, head_path, manual_paths):
     return [(clip, tracks) for clip, source_skeleton, tracks in accepted.values() if source_skeleton == skeleton]
 
 
-def palette(speaker, mod, sid, donor_settings=None):
-    head, manual = _settings(mod, sid) if donor_settings is None else donor_settings
+def palette(speaker, mod, sid, donor_settings, *, laugh=False):
+    head, manual = donor_settings
     try:
         clips = _load_donors(speaker, head, manual)
     except RuntimeError as exc:
@@ -217,6 +339,19 @@ def palette(speaker, mod, sid, donor_settings=None):
         values[shape] = {curve: lib.get_float_value_at_time(clip, curve, at) if curve in present else 0.0
                          for curve in curves}
     fingerprint = [(shape, clip.get_path_name(), at) for shape, (clip, at) in picks.items()]
+    blink = _sample_blink(frames, names, curves, track_names, poses, values)
+    if blink:
+        fingerprint.append(("blink-v1", *blink))
+        log.info("Blink donor for %s: %s at %.3f s" % (speaker, *blink))
+    else:
+        log.info("No usable blink for %s. Using the idle eye pose." % speaker)
+    if laugh:
+        for feature in ("smile", "browsraise"):
+            donor = _sample_expression(frames, names, curves, track_names, poses, values, feature)
+            if donor:
+                log.info("Laugh %s donor for %s: %s at %.3f s" % (feature, speaker, *donor))
+            else:
+                log.info("No usable laugh %s for %s." % (feature, speaker))
     log.summary("Donors for %s: %d clips (%s), %d sampled poses.\n%s" % (
         speaker, len(clips), "manual" if manual else "automatic", len(samples),
         "NPC head Skeleton verified." if head else "Donor Skeleton consistency verified. NPC head mesh not specified.",
@@ -260,18 +395,31 @@ def existing_clip(package, signature, face, duration, dirty):
     return clip, marker != signature or not duration_matches
 
 
-def write_keys(clip, face, duration, times, weights):
+def write_keys(clip, face, duration, times, weights, *, laugh=False):
     _, names, poses, values, _ = face
     controller = clip.get_editor_property("controller")
     existing_curves = _curves(clip)
     idle = [{"X": 1.0}] * len(times)
+    blink = _blink_keys(times, clip.get_path_name()) if "blink0" in poses else idle
+    expressions = {feature: _expression_keys(times, duration, feature)
+                   for feature in ("smile", "browsraise") if laugh and feature in poses}
+
+    def channel_keys(name, mouth):
+        lower = name.lower()
+        if "blink" in lower:
+            return blink
+        for feature, keys in expressions.items():
+            if feature in lower:
+                return keys
+        return weights if mouth else idle
+
     controller.open_bracket("Dialog Voice Tools lip sync", False)
     try:
         clip.set_editor_property("rate_scale", 1.0)
         controller.set_frame_rate(unreal.FrameRate(numerator=FPS, denominator=1), False)
         controller.set_number_of_frames(unreal.FrameNumber(value=len(times) - 1), False)
         for index, name in enumerate(names):
-            keys = weights if _mouth_bone(name) else idle
+            keys = channel_keys(name, _mouth_bone(name))
             transforms = {shape: transform[index] for shape, transform in poses.items()}
             if not controller.set_bone_track_keys(name, [_vector(transforms, "translation", w) for w in keys],
                                                   [_rotation(transforms, w) for w in keys],
@@ -282,7 +430,7 @@ def write_keys(clip, face, duration, times, weights):
             ident.set_curve_identifier(name, unreal.RawCurveTrackTypes.RCT_FLOAT)
             if name not in existing_curves:
                 controller.add_curve(ident, 0, False)
-            keys = weights if _mouth_curve(name) else idle
+            keys = channel_keys(name, _mouth_curve(name))
             raw = [unreal.RichCurveKey(time=at, value=sum(values[shape].get(name, 0.0) * weight for shape, weight in w.items()),
                                        interp_mode=unreal.RichCurveInterpMode.RCIM_LINEAR)
                    for at, w in zip(times, keys)]
@@ -294,12 +442,12 @@ def write_keys(clip, face, duration, times, weights):
         raise RuntimeError("Animation/WAV duration mismatch: " + clip.get_path_name())
 
 
-def build(package, signature, face, duration, times, weights, clip=None):
+def build(package, signature, face, duration, times, weights, clip=None, *, laugh=False):
     if clip is None:
         clip = unreal.EditorAssetLibrary.duplicate_loaded_asset(face[0], package)
     if not isinstance(clip, unreal.AnimSequence) or clip.get_path_name().split(".")[0] != package:
         raise RuntimeError("Cannot open facial animation for build: " + package)
-    write_keys(clip, face, duration, times, weights)
+    write_keys(clip, face, duration, times, weights, laugh=laugh)
     unreal.EditorAssetLibrary.set_metadata_tag(clip, SIGNATURE, signature)
     if not unreal.EditorAssetLibrary.save_loaded_asset(clip, False):
         raise RuntimeError("Cannot save " + package)

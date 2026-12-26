@@ -1,4 +1,4 @@
-"""Build and assign localized face animations for the dialog's NPC."""
+"""Build and assign localized face animations for the dialog's speaking NPCs."""
 import hashlib
 import json
 import shutil
@@ -16,6 +16,7 @@ from .dialog import PLAYER
 @dataclass(frozen=True)
 class Job:
     phrase: str
+    speaker: str
     language: str
     source: dict
     transcript: str
@@ -36,19 +37,22 @@ def _enum(language):
     return getattr(unreal.LocalizationLanguage, name.upper())
 
 
-def _speaker(phrases):
-    speakers = sorted({phrase["speaker"] for phrase in phrases} - {PLAYER})
-    if len(speakers) != 1:
-        raise RuntimeError("Lip Sync requires one NPC speaker, found: " + ", ".join(speakers))
-    return speakers[0]
+def _speakers(phrases):
+    speakers = list(dict.fromkeys(p["speaker"] for p in phrases if p["speaker"] != PLAYER))
+    if not speakers:
+        raise RuntimeError("No speaking NPC found in the dialog.")
+    return speakers
 
 
 def check_donors(mod, sid):
     progress.step("Checking and sampling facial donors")
     info = dialog.load_dialog(mod, sid)
-    speaker = _speaker(info["phrases"])
-    face_animation.palette(speaker, mod, info["sid"])
-    log.info("Lip sync donor check passed for " + speaker)
+    speakers = _speakers(info["phrases"])
+    settings = face_animation.read_settings(mod, info["sid"], speakers)
+    for speaker in speakers:
+        progress.checkpoint()
+        face_animation.palette(speaker, mod, info["sid"], settings.get(speaker, (None, [])))
+        log.info("Lip sync donor check passed for " + speaker)
     return 0
 
 
@@ -94,20 +98,31 @@ def _table_update(table, slots):
     return payload, merged
 
 
-def _plan(mod, sid, content, rows, speaker):
+def _plan(mod, sid, content, rows):
     languages_names = wwise_read.WWISE_TO_TABLE_LANGUAGE
     texts = {key: value for asset in texttool.find_topic_assets(content)
              for key, value in texttool.phrase_texts(asset).items()}
     if not texts:
         raise RuntimeError("No saved TextTool strings found")
-    face = face_animation.palette(speaker, mod, sid)
+    speakers = _speakers(row["phrase"] for row in rows)
+    all_speakers = _speakers(dialog.load_dialog(mod, sid)["phrases"])
+    settings = face_animation.read_settings(mod, sid, all_speakers)
+    laughing = {row["phrase"]["speaker"] for row in rows
+                if any(lip_cues.is_laugh(texts.get(row["phrase"]["text_sid"], {}).get(languages_names[lang], ""))
+                       for lang in row["sources"])}
+    faces = {}
+    for speaker in speakers:
+        progress.checkpoint()
+        faces[speaker] = face_animation.palette(speaker, mod, sid, settings.get(speaker, (None, [])),
+                                               laugh=speaker in laughing)
     base = "/%s/Animations/Face/DVT/%s" % (mod, sid)
     dirty = {p.get_path_name() for p in unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages()}
     jobs = []
     for row in rows:
         phrase = row["phrase"]
-        if phrase["speaker"] != speaker:
+        if phrase["speaker"] == PLAYER:
             continue
+        face = faces[phrase["speaker"]]
         for language, source in row["sources"].items():
             progress.checkpoint()
             _enum(language)
@@ -119,12 +134,15 @@ def _plan(mod, sid, content, rows, speaker):
             package = base + "/" + name
             data = hashlib.sha256(Path(source["path"]).read_bytes()).hexdigest()
             version = "dvt-face-v2-laugh-sustained" if lip_cues.is_laugh(transcript) else "dvt-face-v2"
+            if lip_cues.is_laugh(transcript) and any(key in face[2] for key in ("smile", "browsraise")):
+                version = "dvt-face-v3-laugh-expression"
             signature = hashlib.sha256(json.dumps(
                 [version, data, transcript, language, face[-1]], ensure_ascii=False
             ).encode("utf-8")).hexdigest()
             clip, needs_build = face_animation.existing_clip(package, signature, face, source["seconds"], dirty)
-            jobs.append(Job(phrase["sid"], language, source, transcript, package, signature, clip, needs_build))
-    return face, jobs
+            jobs.append(Job(phrase["sid"], phrase["speaker"], language, source, transcript,
+                            package, signature, clip, needs_build))
+    return faces, jobs
 
 
 def _backup_updated_clips(mod, sid, content, pending):
@@ -163,13 +181,14 @@ def _prepare_cues(exe, pending):
     return cues
 
 
-def build(mod, sid, languages, blueprint_path=None):
+def build(mod, sid, languages, blueprint_path=None, partial=False):
     progress.step("Checking Wwise events and source audio")
-    blueprint, content, rows = editor_build.prepare(mod, sid, languages, blueprint_path)
+    blueprint, content, rows = editor_build.prepare(mod, sid, languages, blueprint_path, partial)
     progress.step("Selecting donors and checking existing clips")
-    speaker = _speaker(row["phrase"] for row in rows)
+    if not any(row["phrase"]["speaker"] != PLAYER for row in rows):
+        raise RuntimeError("No voiced NPC phrases to build.")
     exe = lip_cues.executable()
-    face, jobs = _plan(mod, sid, content, rows, speaker)
+    faces, jobs = _plan(mod, sid, content, rows)
     table = editor_build.RuntimeTable(blueprint, content, "FaceAnimation", "voice_localized_assets_container")
     slots = {}
     for job in jobs:
@@ -178,7 +197,7 @@ def build(mod, sid, languages, blueprint_path=None):
     pending = [job for job in jobs if job.needs_build]
     updates = sum(job.clip is not None for job in pending)
     log.info("Preparing lip sync for %s: %d new, %d to update, %d reusable."
-             % (speaker, len(pending) - updates, updates, len(jobs) - len(pending)))
+             % (", ".join(faces), len(pending) - updates, updates, len(jobs) - len(pending)))
     written = 0
     try:
         progress.step("Preparing audio cues")
@@ -188,7 +207,9 @@ def build(mod, sid, languages, blueprint_path=None):
         with progress.scope(len(pending), "Saving animation clips"):
             for index, (job, (times, weights, method)) in enumerate(zip(pending, cues), 1):
                 progress.step(f"Saving clip {index}/{len(pending)} — {job.phrase} ({job.language})")
-                clip = face_animation.build(job.package, job.signature, face, job.source["seconds"], times, weights, job.clip)
+                face = faces[job.speaker]
+                clip = face_animation.build(job.package, job.signature, face, job.source["seconds"],
+                                            times, weights, job.clip, laugh=lip_cues.is_laugh(job.transcript))
                 if clip.get_path_name() != job.object_path:
                     raise RuntimeError("Unexpected saved lip sync asset path: " + clip.get_path_name())
                 written += 1
@@ -203,9 +224,12 @@ def build(mod, sid, languages, blueprint_path=None):
         if inspection.face_bindings(table.file) != expected:
             raise RuntimeError("Saved FaceAnimation failed verification: " + table.package)
     action = "saved" if payload is not None else "assignments retained"
-    log.summary("FaceAnimation %s: %d NPC phrases, %d localized clips.\n"
-                "Created: %d. Updated: %d. Reused: %d.\nLanguages: %s." %
-                (action, len(slots), len(jobs), len(pending) - updates, updates,
-                 len(jobs) - len(pending), ", ".join(languages)))
+    total = sum(len(row) for row in expected.values())
+    counts = ", ".join(f"{lang}: {sum(lang in row for row in slots.values())}" for lang in languages)
+    log.summary("Processed: %d NPC phrases, %d clips (%s).\n"
+                "Created: %d. Updated: %d. Reused: %d.\n"
+                "FaceAnimation %s: %d bindings in the table." %
+                (len(slots), len(jobs), counts, len(pending) - updates, updates,
+                 len(jobs) - len(pending), action, total))
     log.info("FaceAnimation table: " + table.package)
     return 0
